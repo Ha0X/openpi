@@ -7,6 +7,10 @@ from transformers import PaliGemmaForConditionalGeneration
 from transformers.models.auto import CONFIG_MAPPING
 from transformers.models.gemma import modeling_gemma
 
+# 这个文件定义了一个组合模型：
+# - `paligemma` 负责视觉语言前缀（image/text prefix）
+# - `gemma_expert` 负责动作相关后缀（action suffix）
+# 训练时，二者会在每一层共享同一次 attention；推理时，也支持只跑 prefix 或只跑 suffix。
 
 class PaliGemmaWithExpertModel(nn.Module):
     def __init__(
@@ -20,6 +24,7 @@ class PaliGemmaWithExpertModel(nn.Module):
             use_adarms = [False, False]
         super().__init__()
 
+        # 构造 Hugging Face 的 PaliGemma 配置，并用 openpi 的配置值覆盖其中的文本/视觉参数。
         vlm_config_hf = CONFIG_MAPPING["paligemma"]()
         vlm_config_hf._vocab_size = 257152  # noqa: SLF001
         vlm_config_hf.image_token_index = 257152
@@ -29,6 +34,7 @@ class PaliGemmaWithExpertModel(nn.Module):
         vlm_config_hf.text_config.head_dim = vlm_config.head_dim
         vlm_config_hf.text_config.num_hidden_layers = vlm_config.depth
         vlm_config_hf.text_config.num_key_value_heads = vlm_config.num_kv_heads
+        # 与 JAX 侧实现保持一致的激活函数设置。
         vlm_config_hf.text_config.hidden_activation = "gelu_pytorch_tanh"
         vlm_config_hf.text_config.torch_dtype = "float32"
         vlm_config_hf.text_config.vocab_size = 257152
@@ -53,8 +59,11 @@ class PaliGemmaWithExpertModel(nn.Module):
             adarms_cond_dim=action_expert_config.width if use_adarms[1] else None,
         )
 
+        # VLM 主干：负责 prefix token（图像/语言）。
         self.paligemma = PaliGemmaForConditionalGeneration(config=vlm_config_hf)
+        # Action expert：负责 suffix token（状态/动作侧的隐表示）。
         self.gemma_expert = GemmaForCausalLM(config=action_expert_config_hf)
+        # expert 直接消费外部传入的 suffix embeddings，不从 token id 查 embedding。
         self.gemma_expert.model.embed_tokens = None
 
         self.to_bfloat16_for_selected_params(precision)
@@ -82,12 +91,14 @@ class PaliGemmaWithExpertModel(nn.Module):
                 param.data = param.data.to(dtype=torch.float32)
 
     def embed_image(self, image: torch.Tensor):
+        # 走 PaliGemma 的视觉塔，把图像转成 prefix image embeddings。
         return self.paligemma.model.get_image_features(image)
 
     def embed_language_tokens(self, tokens: torch.Tensor):
         return self.paligemma.language_model.embed_tokens(tokens)
 
     def forward(
+            
         self,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
@@ -99,6 +110,7 @@ class PaliGemmaWithExpertModel(nn.Module):
         if adarms_cond is None:
             adarms_cond = [None, None]
         if inputs_embeds[1] is None:
+            # 仅运行 prefix 路径，用于构建/更新视觉语言上下文和 KV cache。
             prefix_output = self.paligemma.language_model.forward(
                 inputs_embeds=inputs_embeds[0],
                 attention_mask=attention_mask,
@@ -111,6 +123,7 @@ class PaliGemmaWithExpertModel(nn.Module):
             prefix_output = prefix_output.last_hidden_state
             suffix_output = None
         elif inputs_embeds[0] is None:
+            # 仅运行 suffix 路径，用于在给定 prefix cache 的情况下处理动作后缀。
             suffix_output = self.gemma_expert.model.forward(
                 inputs_embeds=inputs_embeds[1],
                 attention_mask=attention_mask,
@@ -123,6 +136,9 @@ class PaliGemmaWithExpertModel(nn.Module):
             prefix_output = None
             prefix_past_key_values = None
         else:
+            # prefix 和 suffix 同时存在时，按层手工执行“联合 attention + 各自 FFN”。
+            # 也就是说，prefix token 走 VLM 权重，suffix token 走 action expert 权重，
+            # 但 attention 是在拼接后的整段序列上统一计算的。
             models = [self.paligemma.language_model, self.gemma_expert.model]
             num_layers = self.paligemma.config.text_config.num_hidden_layers
 

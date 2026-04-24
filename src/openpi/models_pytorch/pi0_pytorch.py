@@ -10,6 +10,34 @@ import openpi.models.gemma as _gemma
 from openpi.models_pytorch.gemma_pytorch import PaliGemmaWithExpertModel
 import openpi.models_pytorch.preprocessing_pytorch as _preprocessing
 
+# 这个文件实现了 pi0 / pi0.5 策略模型的 PyTorch 版本。
+#
+# 整体结构：
+# - `PaliGemmaWithExpertModel` 提供共享的 Transformer 主干：
+#   image / language prefix 走 PaliGemma 这一支，
+#   suffix token 走 Gemma action expert 这一支。
+# - `PI0Pytorch` 在这个主干外面补上机器人任务相关逻辑：
+#   动作投影、时间步条件注入、flow matching loss，以及迭代式动作采样。
+#
+# 执行流程：
+# 1. `_preprocess_observation` 预处理并拆开 observation。
+# 2. `embed_prefix` 把图像和文本 prompt 变成 prefix embeddings。
+# 3. `embed_suffix` 把 state / 带噪动作 / timestep 变成 suffix embeddings。
+# 4. `forward` 负责训练：
+#    - 采样 noise 和 timestep
+#    - 构造中间状态 x_t 和目标速度 u_t
+#    - 跑联合 Transformer
+#    - 预测 v_t，并计算 MSE(u_t, v_t)
+# 5. `sample_actions` 负责推理：
+#    - 先缓存一次 prefix KV
+#    - 反复调用 `denoise_step`
+#    - 用 Euler 积分从 t=1 迭代到 t=0，得到动作序列
+#
+# pi0 和 pi0.5 的关键区别：
+# - pi0 使用显式的 state token，并用 MLP 直接融合 timestep 和 action 特征。
+# - pi0.5 不走这里的显式 state token 路径，而是通过 adaRMS（`adarms_cond`）
+#   把 timestep 条件注入 action expert。
+
 
 def get_safe_dtype(target_dtype, device_type):
     """Get a safe dtype for the given device type."""
@@ -112,7 +140,7 @@ class PI0Pytorch(nn.Module):
         if config.pytorch_compile_mode is not None:
             self.sample_actions = torch.compile(self.sample_actions, mode=config.pytorch_compile_mode)
 
-        # Initialize gradient checkpointing flag
+        # Controls whether selected subcomputations use torch.utils.checkpoint in training.
         self.gradient_checkpointing_enabled = False
 
         msg = "transformers_replace is not installed correctly. Please install it with `uv pip install transformers==4.53.2` and `cp -r ./src/openpi/models_pytorch/transformers_replace/* .venv/lib/python3.11/site-packages/transformers/`."
@@ -155,12 +183,12 @@ class PI0Pytorch(nn.Module):
         return func(*args, **kwargs)
 
     def _prepare_attention_masks_4d(self, att_2d_masks):
-        """Helper method to prepare 4D attention masks for transformer."""
+        """Convert a boolean 2D mask into the additive 4D mask expected by HF attention."""
         att_2d_masks_4d = att_2d_masks[:, None, :, :]
         return torch.where(att_2d_masks_4d, 0.0, -2.3819763e38)
 
     def _preprocess_observation(self, observation, *, train=True):
-        """Helper method to preprocess observation."""
+        """Run image preprocessing and unpack the observation into the tensors used below."""
         observation = _preprocessing.preprocess_observation_pytorch(observation, train=train)
         return (
             list(observation.images.values()),
@@ -187,14 +215,12 @@ class PI0Pytorch(nn.Module):
     def embed_prefix(
         self, images, img_masks, lang_tokens, lang_masks
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Embed images with SigLIP and language tokens with embedding layer to prepare
-        for PaliGemma transformer processing.
-        """
+        """Build the prefix sequence from image embeddings and language token embeddings."""
         embs = []
         pad_masks = []
         att_masks = []
 
-        # Process images
+        # Image tokens are produced by the PaliGemma vision tower.
         for img, img_mask in zip(images, img_masks, strict=True):
 
             def image_embed_func(img):
@@ -207,10 +233,10 @@ class PI0Pytorch(nn.Module):
             embs.append(img_emb)
             pad_masks.append(img_mask[:, None].expand(bsize, num_img_embs))
 
-            # Create attention masks so that image tokens attend to each other
+            # Prefix tokens share full attention within the prefix block.
             att_masks += [0] * num_img_embs
 
-        # Process language tokens
+        # Language tokens are embedded by the PaliGemma text model.
         def lang_embed_func(lang_tokens):
             lang_emb = self.paligemma_with_expert.embed_language_tokens(lang_tokens)
             lang_emb_dim = lang_emb.shape[-1]
@@ -221,7 +247,6 @@ class PI0Pytorch(nn.Module):
         embs.append(lang_emb)
         pad_masks.append(lang_masks)
 
-        # full attention between image and language inputs
         num_lang_embs = lang_emb.shape[1]
         att_masks += [0] * num_lang_embs
 
@@ -229,14 +254,13 @@ class PI0Pytorch(nn.Module):
         pad_masks = torch.cat(pad_masks, dim=1)
         att_masks = torch.tensor(att_masks, dtype=torch.bool, device=pad_masks.device)
 
-        # Get batch size from the first dimension of the concatenated tensors
         bsize = pad_masks.shape[0]
         att_masks = att_masks[None, :].expand(bsize, len(att_masks))
 
         return embs, pad_masks, att_masks
 
     def embed_suffix(self, state, noisy_actions, timestep):
-        """Embed state, noisy_actions, timestep to prepare for Expert Gemma processing."""
+        """Build the suffix sequence consumed by the action expert."""
         embs = []
         pad_masks = []
         att_masks = []
@@ -245,7 +269,7 @@ class PI0Pytorch(nn.Module):
             if self.state_proj.weight.dtype == torch.float32:
                 state = state.to(torch.float32)
 
-            # Embed state
+            # pi0 uses an explicit state token at the start of the suffix.
             def state_proj_func(state):
                 return self.state_proj(state)
 
@@ -258,16 +282,14 @@ class PI0Pytorch(nn.Module):
             state_mask = torch.ones(bsize, 1, dtype=torch.bool, device=device)
             pad_masks.append(state_mask)
 
-            # Set attention masks so that image and language inputs do not attend to state or actions
             att_masks += [1]
 
-        # Embed timestep using sine-cosine positional encoding with sensitivity in the range [0, 1]
+        # The flow-matching timestep is embedded with a sinusoidal encoding.
         time_emb = create_sinusoidal_pos_embedding(
             timestep, self.action_in_proj.out_features, min_period=4e-3, max_period=4.0, device=timestep.device
         )
         time_emb = time_emb.type(dtype=timestep.dtype)
 
-        # Fuse timestep + action information using an MLP
         def action_proj_func(noisy_actions):
             return self.action_in_proj(noisy_actions)
 
@@ -277,7 +299,7 @@ class PI0Pytorch(nn.Module):
             time_emb = time_emb[:, None, :].expand_as(action_emb)
             action_time_emb = torch.cat([action_emb, time_emb], dim=2)
 
-            # Apply MLP layers
+            # pi0 mixes timestep and action token features directly with an MLP.
             def mlp_func(action_time_emb):
                 x = self.action_time_mlp_in(action_time_emb)
                 x = F.silu(x)  # swish == silu
@@ -286,7 +308,7 @@ class PI0Pytorch(nn.Module):
             action_time_emb = self._apply_checkpoint(mlp_func, action_time_emb)
             adarms_cond = None
         else:
-            # time MLP (for adaRMS)
+            # pi0.5 keeps action tokens separate and injects timestep through adaRMS.
             def time_mlp_func(time_emb):
                 x = self.time_mlp_in(time_emb)
                 x = F.silu(x)  # swish == silu
@@ -297,14 +319,13 @@ class PI0Pytorch(nn.Module):
             action_time_emb = action_emb
             adarms_cond = time_emb
 
-        # Add to input tokens
         embs.append(action_time_emb)
 
         bsize, action_time_dim = action_time_emb.shape[:2]
         action_time_mask = torch.ones(bsize, action_time_dim, dtype=torch.bool, device=timestep.device)
         pad_masks.append(action_time_mask)
 
-        # Set attention masks so that image, language and state inputs do not attend to action tokens
+        # The suffix is causal: later action tokens cannot be seen by earlier ones.
         att_masks += [1] + ([0] * (self.config.action_horizon - 1))
 
         embs = torch.cat(embs, dim=1)
@@ -315,7 +336,7 @@ class PI0Pytorch(nn.Module):
         return embs, pad_masks, att_masks, adarms_cond
 
     def forward(self, observation, actions, noise=None, time=None) -> Tensor:
-        """Do a full training forward pass and compute the loss (batch_size x num_steps x num_motors)"""
+        """Run the training forward pass and return elementwise flow-matching MSE loss."""
         images, img_masks, lang_tokens, lang_masks, state = self._preprocess_observation(observation, train=True)
 
         if noise is None:
@@ -343,10 +364,8 @@ class PI0Pytorch(nn.Module):
         att_2d_masks = make_att_2d_masks(pad_masks, att_masks)
         position_ids = torch.cumsum(pad_masks, dim=1) - 1
 
-        # Prepare attention masks
         att_2d_masks_4d = self._prepare_attention_masks_4d(att_2d_masks)
 
-        # Apply gradient checkpointing if enabled
         def forward_func(prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond):
             (_, suffix_out), _ = self.paligemma_with_expert.forward(
                 attention_mask=att_2d_masks_4d,
@@ -365,7 +384,6 @@ class PI0Pytorch(nn.Module):
         suffix_out = suffix_out[:, -self.config.action_horizon :]
         suffix_out = suffix_out.to(dtype=torch.float32)
 
-        # Apply gradient checkpointing to final action projection if enabled
         def action_out_proj_func(suffix_out):
             return self.action_out_proj(suffix_out)
 
@@ -375,7 +393,7 @@ class PI0Pytorch(nn.Module):
 
     @torch.no_grad()
     def sample_actions(self, device, observation, noise=None, num_steps=10) -> Tensor:
-        """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)"""
+        """Sample an action chunk by integrating the learned flow from noise to actions."""
         bsize = observation.state.shape[0]
         if noise is None:
             actions_shape = (bsize, self.config.action_horizon, self.config.action_dim)
@@ -387,7 +405,7 @@ class PI0Pytorch(nn.Module):
         prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
         prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
 
-        # Compute image and language key value cache
+        # Prefix KV cache is computed once and reused across denoising steps.
         prefix_att_2d_masks_4d = self._prepare_attention_masks_4d(prefix_att_2d_masks)
         self.paligemma_with_expert.paligemma.language_model.config._attn_implementation = "eager"  # noqa: SLF001
 
@@ -414,7 +432,7 @@ class PI0Pytorch(nn.Module):
                 expanded_time,
             )
 
-            # Euler step - use new tensor assignment instead of in-place operation
+            # Euler integration step for the flow field.
             x_t = x_t + dt * v_t
             time += dt
         return x_t
@@ -427,7 +445,7 @@ class PI0Pytorch(nn.Module):
         x_t,
         timestep,
     ):
-        """Apply one denoising step of the noise `x_t` at a given timestep."""
+        """Predict the flow velocity for one suffix denoising step."""
         suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(state, x_t, timestep)
 
         suffix_len = suffix_pad_masks.shape[1]
@@ -443,7 +461,6 @@ class PI0Pytorch(nn.Module):
         prefix_offsets = torch.sum(prefix_pad_masks, dim=-1)[:, None]
         position_ids = prefix_offsets + torch.cumsum(suffix_pad_masks, dim=1) - 1
 
-        # Prepare attention masks
         full_att_2d_masks_4d = self._prepare_attention_masks_4d(full_att_2d_masks)
         self.paligemma_with_expert.gemma_expert.model.config._attn_implementation = "eager"  # noqa: SLF001
 
